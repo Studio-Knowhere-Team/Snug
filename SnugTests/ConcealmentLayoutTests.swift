@@ -87,4 +87,33 @@ final class ConcealmentLayoutTests: XCTestCase {
             inventory: inv, allowedBundleIDs: ["com.b", "Studio-Knowhere.Snug"], ownPID: 1)
         XCTAssertEqual(hidden.map(\.bundleID), ["com.a", "com.new"])
     }
+
+    func testAppsWithOnlyZeroWidthItemsAreUnplaced() {
+        let inv = [
+            item(10, "com.a", "Alpha", x: 100),
+            item(11, "com.off", "TurnedOff", x: 0, w: 0),
+            item(12, "com.mixed", "Mixed", x: 120),
+            item(12, "com.mixed", "Mixed", x: 0, w: 0),
+        ]
+        let s = ConcealmentLayout.resolve(inventory: inv, boundaryX: 500, ownPID: 1)
+        XCTAssertEqual(s.unplacedBundleIDs, ["com.off"])
+        XCTAssertEqual(s.hiddenBundleIDs, ["com.a", "com.mixed"])
+    }
+
+    func testRescanAgreesWithCollapseCount() {
+        // At collapse: Alpha hidden, Beta visible, TurnedOff unplaced.
+        let atCollapse = [
+            item(10, "com.a", "Alpha", x: 100),
+            item(11, "com.b", "Beta", x: 900),
+            item(13, "com.off", "TurnedOff", x: 0, w: 0),
+        ]
+        let s = ConcealmentLayout.resolve(inventory: atCollapse, boundaryX: 500, ownPID: 1)
+        // A rescan with an unchanged bar must give the same answer, and an
+        // app launched since the collapse still counts as hidden.
+        let rescan = atCollapse + [item(14, "com.new", "Newcomer", x: 0, w: 0)]
+        let hidden = ConcealmentLayout.hiddenApps(
+            inventory: rescan, allowedBundleIDs: Set(s.visibleBundleIDs),
+            unplacedBundleIDs: s.unplacedBundleIDs, ownPID: 1)
+        XCTAssertEqual(hidden.map(\.bundleID), ["com.a", "com.new"])
+    }
 }

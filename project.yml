@@ -33,6 +33,8 @@ targets:
         GENERATE_INFOPLIST_FILE: false
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_STRICT_CONCURRENCY: complete
+        SWIFT_OBJC_BRIDGING_HEADER: Snug/Snug-Bridging-Header.h
+        CLANG_ENABLE_OBJC_ARC: true
       configs:
         Debug:
           CODE_SIGN_IDENTITY: "Apple Development"

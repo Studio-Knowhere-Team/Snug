@@ -42,6 +42,10 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
     private var assertion: MenuBarConcealment.Token?
     /// Bundle IDs the live assertion permits (excluding our own).
     private var allowedBundleIDs: Set<String> = []
+    /// Apps that had no placed item at collapse time (see
+    /// `ConcealmentLayout.Sections.unplacedBundleIDs`). Never counted as
+    /// hidden while collapsed, so rescans agree with the collapse count.
+    private var unplacedBundleIDs: Set<String> = []
 
     /// Apps in the hidden section, for the badge and the right-click menu.
     private var hiddenApps: [ConcealmentLayout.App] = []
@@ -92,7 +96,12 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
                                     name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         // Launch notifications never fire for LSUIElement apps — exactly the
         // apps that own status items — so also watch the running list itself.
-        runningAppsObservation = NSWorkspace.shared.observe(\.runningApplications, options: [.new]) { [weak self] _, _ in
+        // Background-only processes come and go constantly (a browser spawns
+        // one per tab) and can never own a status item, so changes made up
+        // entirely of them don't warrant a rescan.
+        runningAppsObservation = NSWorkspace.shared.observe(\.runningApplications, options: [.new, .old]) { [weak self] _, change in
+            let changed = (change.newValue ?? []) + (change.oldValue ?? [])
+            guard changed.isEmpty || changed.contains(where: { $0.activationPolicy != .prohibited }) else { return }
             Task { @MainActor in self?.scheduleRescan() }
         }
         workspaceCenter.addObserver(self, selector: #selector(screensDidSleep),
@@ -275,6 +284,7 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
                 old?.invalidate()
 
                 self.allowedBundleIDs = allowed
+                self.unplacedBundleIDs = sections.unplacedBundleIDs
                 self.hiddenApps = sections.hidden
                 self.cacheIcons(for: sections.hidden)
                 self.isCollapsed = true
@@ -304,6 +314,7 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
         MenuBarConcealment.invalidateAll()
         snugLog(" expanded (live assertions now: %d)", MenuBarConcealment.liveTokenCount)
         allowedBundleIDs = []
+        unplacedBundleIDs = []
         isCollapsed = false
         updateToggleIcon()
         autoCollapseIfNeeded()
@@ -316,12 +327,14 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
         guard isCollapsed, !isBusy, assertion != nil else { return }
         let gen = generation
         let allowed = allowedBundleIDs
+        let unplaced = unplacedBundleIDs
         Task { @MainActor [weak self] in
             guard let self else { return }
             let inventory = await AccessibilityMenuBarHelper.inventory()
             guard gen == self.generation, self.isCollapsed else { return }
             let hidden = ConcealmentLayout.hiddenApps(
-                inventory: inventory, allowedBundleIDs: allowed, ownPID: self.ownPID)
+                inventory: inventory, allowedBundleIDs: allowed,
+                unplacedBundleIDs: unplaced, ownPID: self.ownPID)
             if hidden.map(\.bundleID) != self.hiddenApps.map(\.bundleID)
                 || hidden.reduce(0, { $0 + $1.items.count }) != self.hiddenItemCount {
                 snugLog(" rescan: hidden now %@", hidden.map(\.appName).joined(separator: ", "))
@@ -386,7 +399,8 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
                 old?.invalidate()
                 self.allowedBundleIDs = newAllowed
                 let hidden = ConcealmentLayout.hiddenApps(
-                    inventory: inventory, allowedBundleIDs: newAllowed, ownPID: self.ownPID)
+                    inventory: inventory, allowedBundleIDs: newAllowed,
+                    unplacedBundleIDs: self.unplacedBundleIDs, ownPID: self.ownPID)
                 self.hiddenApps = hidden
                 self.cacheIcons(for: hidden)
                 self.updateToggleIcon()
@@ -450,15 +464,63 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
 
     // MARK: - Auto-collapse
 
+    /// While the user is mid-interaction, a due auto-collapse re-checks at
+    /// this interval instead of firing.
+    private static let autoCollapseRecheck: TimeInterval = 1
+    /// Re-checks before collapsing anyway, so a window that merely looks
+    /// like an open menu can't block auto-collapse forever.
+    private static let maxAutoCollapseDeferrals = 60
+
     private func autoCollapseIfNeeded() {
         guard preferences.isAutoHide, !isCollapsed else { return }
+        scheduleAutoCollapse(after: preferences.autoHideInterval.seconds, deferrals: 0)
+    }
+
+    private func scheduleAutoCollapse(after interval: TimeInterval, deferrals: Int) {
         autoHideTimer?.invalidate()
-        autoHideTimer = Timer.scheduledTimer(withTimeInterval: preferences.autoHideInterval.seconds,
-                                             repeats: false) { [weak self] _ in
+        autoHideTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.preferences.isAutoHide, !self.isActivatingItem else { return }
+                guard let self, self.preferences.isAutoHide, !self.isCollapsed,
+                      !self.isActivatingItem else { return }
+                // Collapsing now would conceal the icon whose menu the user
+                // is reading (typically one just opened from the right-click
+                // menu), or read sections mid Cmd-drag. Wait until they're done.
+                if deferrals < Self.maxAutoCollapseDeferrals, self.userIsInteractingWithMenuBar() {
+                    self.scheduleAutoCollapse(after: Self.autoCollapseRecheck, deferrals: deferrals + 1)
+                    return
+                }
                 self.collapseMenuBar()
             }
+        }
+    }
+
+    /// A mouse button is held (a drag in progress) or a menu is open below
+    /// the menu bar — ours, or any app's.
+    private func userIsInteractingWithMenuBar() -> Bool {
+        NSEvent.pressedMouseButtons != 0 || contextMenuIsOpen || Self.menuIsOpenBelowMenuBar()
+    }
+
+    /// Whether an on-screen pop-up-menu-level window hangs from the top of
+    /// a display: a status item's menu, or an app menu opened from the bar.
+    /// Context menus elsewhere on screen don't count. Window level and
+    /// bounds need no Screen Recording permission.
+    private static func menuIsOpenBelowMenuBar() -> Bool {
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                       kCGNullWindowID) as? [[String: Any]]
+        else { return false }
+        let menuLevel = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        // Display top edges in the window list's top-left-origin space.
+        let displayTops: [CGFloat] = NSScreen.screens.compactMap { screen in
+            (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID)
+                .map { CGDisplayBounds($0).minY }
+        }
+        return windows.contains { window in
+            guard window[kCGWindowLayer as String] as? Int == menuLevel,
+                  let boundsDict = window[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict)
+            else { return false }
+            // A menu opened from the bar starts just below it (≤ ~40 pt).
+            return displayTops.contains { top in bounds.minY >= top && bounds.minY - top <= 60 }
         }
     }
 

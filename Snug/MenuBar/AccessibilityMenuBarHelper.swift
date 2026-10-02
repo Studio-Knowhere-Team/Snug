@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import os
 
 /// Resolved info for a hidden menu bar item.
 struct HiddenItemInfo: Sendable {
@@ -513,31 +514,47 @@ extension AccessibilityMenuBarHelper {
     /// `CGWindowListCopyWindowInfo` reports no per-item windows at all (the
     /// bar is one Window Server surface). Needs Accessibility just to read.
     ///
-    /// Only `.app` bundles are asked — XPC and WebKit helpers never own
-    /// status items and each would otherwise sit out the messaging timeout.
-    /// Concealed items are still reported, with stale or zero frames, which
-    /// is what lets the collapsed badge stay accurate.
+    /// Only `.app` bundles that may own status items are asked. XPC
+    /// helpers and background-only (`.prohibited`) processes — Firefox
+    /// content processes, updaters, crash reporters — never do, and each
+    /// would otherwise sit out the messaging timeout. Concealed items are
+    /// still reported, with stale or zero frames, which is what lets the
+    /// collapsed badge stay accurate.
     static func inventory() async -> [AXExtraItem] {
         guard isGranted else { return [] }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let candidates: [InventoryCandidate] = NSWorkspace.shared.runningApplications
-            .filter { $0.processIdentifier != ownPID && $0.bundleURL?.pathExtension == "app" }
+            .filter {
+                $0.processIdentifier != ownPID
+                    && $0.activationPolicy != .prohibited
+                    && $0.bundleURL?.pathExtension == "app"
+            }
             .map { InventoryCandidate(pid: $0.processIdentifier,
                                       bundleID: $0.bundleIdentifier,
                                       name: $0.localizedName ?? "Unknown") }
-        return await Task.detached(priority: .userInitiated) {
-            walkInventory(candidates)
-        }.value
+        // The walk blocks on AX round-trips, so it runs on a GCD queue
+        // rather than tying up a Swift-concurrency pool thread.
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: walkInventory(candidates))
+            }
+        }
     }
 
+    /// Asks every candidate concurrently. A serial walk costs the SUM of
+    /// every app's latency — unresponsive apps each burn the full 100 ms
+    /// timeout, which made a collapse take about a second. In parallel the
+    /// walk costs roughly its slowest few apps. Each AX call targets a
+    /// different process, so the calls are independent.
     nonisolated private static func walkInventory(_ candidates: [InventoryCandidate]) -> [AXExtraItem] {
-        var found: [AXExtraItem] = []
-        for candidate in candidates {
-            found.append(contentsOf: extras(ofPID: candidate.pid,
-                                            bundleID: candidate.bundleID,
-                                            name: candidate.name))
+        let results = OSAllocatedUnfairLock(initialState: [[AXExtraItem]](repeating: [], count: candidates.count))
+        DispatchQueue.concurrentPerform(iterations: candidates.count) { index in
+            let candidate = candidates[index]
+            let items = extras(ofPID: candidate.pid, bundleID: candidate.bundleID, name: candidate.name)
+            guard !items.isEmpty else { return }
+            results.withLock { $0[index] = items }
         }
-        return found.sorted { $0.frame.minX < $1.frame.minX }
+        return results.withLock { $0 }.flatMap { $0 }.sorted { $0.frame.minX < $1.frame.minX }
     }
 
     /// One app's extras. `nonisolated` so both the inventory walk and the

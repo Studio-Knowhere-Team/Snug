@@ -1,5 +1,4 @@
 import AppKit
-import ObjectiveC
 
 /// macOS 27's menu-bar concealment facility, reached through the private
 /// `MenuBarClientCore.framework`.
@@ -34,20 +33,11 @@ import ObjectiveC
 /// - While an assertion is live, MenuBarAgent ignores clicks on the clock, so
 ///   Notification Center cannot be opened from the menu bar.
 ///
-/// Every class and selector is resolved at runtime and checked before use, so
+/// The private classes are reached through `ConcealmentAssertion`, a small
+/// Objective-C bridge that resolves every class and selector at runtime, so
 /// a macOS release that moves or removes the framework reports
 /// `isAvailable == false` instead of trapping.
 enum MenuBarConcealment {
-
-    private static let frameworkPath =
-        "/System/Library/PrivateFrameworks/MenuBarClientCore.framework/MenuBarClientCore"
-    private static let configurationClassName = "MBAssessmentModeConfiguration"
-    private static let assertionClassName = "MBAssessmentModeAssertion"
-    private static let configureSelector =
-        NSSelectorFromString("initWithAllowedSystemItems:allowedBundleIdentifiers:")
-    private static let activateSelector =
-        NSSelectorFromString("activateWithConfiguration:completionHandler:")
-    private static let invalidateSelector = NSSelectorFromString("invalidate")
 
     /// System item IDs to keep visible. Unknown IDs are ignored by the
     /// framework, so a generous range covers items this Mac doesn't have.
@@ -57,24 +47,8 @@ enum MenuBarConcealment {
     /// three seconds of silence means the answer isn't coming.
     static let activationTimeout: Duration = .seconds(3)
 
-    private struct Classes {
-        let configuration: AnyClass
-        let assertion: AnyClass
-    }
-
-    private static let classes: Classes? = {
-        guard dlopen(frameworkPath, RTLD_NOW | RTLD_LOCAL) != nil,
-              let configuration = NSClassFromString(configurationClassName),
-              let assertion = NSClassFromString(assertionClassName),
-              class_respondsToSelector(configuration, configureSelector),
-              class_respondsToSelector(assertion, activateSelector),
-              class_respondsToSelector(assertion, invalidateSelector)
-        else { return nil }
-        return Classes(configuration: configuration, assertion: assertion)
-    }()
-
     /// Whether the concealment facility exists on this macOS.
-    static var isAvailable: Bool { classes != nil }
+    static var isAvailable: Bool { ConcealmentAssertion.isAvailable }
 
     /// Whether the running bundle lives somewhere the allowlist is honoured.
     /// Measured: an app run from a build directory has its own item
@@ -104,11 +78,11 @@ enum MenuBarConcealment {
     /// (or deallocating without invalidating and exiting) restores the bar.
     /// Invalidate explicitly — don't rely on deinit ordering.
     final class Token: @unchecked Sendable {
-        private let assertion: AnyObject
+        private let assertion: ConcealmentAssertion
         private let lock = NSLock()
         private var invalidated = false
 
-        fileprivate init(assertion: AnyObject) {
+        fileprivate init(assertion: ConcealmentAssertion) {
             self.assertion = assertion
             MenuBarConcealment.register(self)
         }
@@ -119,7 +93,7 @@ enum MenuBarConcealment {
             invalidated = true
             lock.unlock()
             guard !alreadyDone else { return }
-            _ = assertion.perform(MenuBarConcealment.invalidateSelector)
+            assertion.invalidate()
             MenuBarConcealment.unregister(self)
         }
     }
@@ -167,28 +141,16 @@ enum MenuBarConcealment {
     /// one so a section change never flashes the whole bar visible.
     @MainActor
     static func activate(allowedBundleIDs: [String]) async throws -> Token {
-        guard let classes else { throw Failure.unavailable }
+        let systemItems = allowedSystemItems.map { NSNumber(value: $0) }
+        let bundles = Array(Set(allowedBundleIDs)).sorted()
 
-        let systemItems = allowedSystemItems.map { NSNumber(value: $0) } as NSArray
-        let bundles = Array(Set(allowedBundleIDs)).sorted() as NSArray
-
-        guard let configuration = (class_createInstance(classes.configuration, 0) as AnyObject?)?
-                .perform(configureSelector, with: systemItems, with: bundles)?
-                .takeUnretainedValue(),
-              let assertion = (class_createInstance(classes.assertion, 0) as AnyObject?)?
-                .perform(NSSelectorFromString("init"))?
-                .takeUnretainedValue()
+        guard let assertion = ConcealmentAssertion(allowedSystemItems: systemItems,
+                                                   allowedBundleIdentifiers: bundles)
         else { throw Failure.unavailable }
 
         let pending = PendingActivation(assertion: assertion)
-
-        let block: @convention(block) (NSError?) -> Void = { error in
-            pending.finish(error: error)
-        }
-        let blockObject: AnyObject = unsafeBitCast(block, to: AnyObject.self)
-
         snugLog(" concealment: activating, allowing %d apps", bundles.count)
-        _ = assertion.perform(activateSelector, with: configuration, with: blockObject)
+        assertion.activate { error in pending.finish(error: error) }
 
         return try await pending.result(timeout: activationTimeout)
     }
@@ -197,7 +159,7 @@ enum MenuBarConcealment {
     /// exactly one resumption and cleaning up the assertion on failure or
     /// timeout (a late success after a timeout is invalidated immediately).
     private final class PendingActivation: @unchecked Sendable {
-        private let assertion: AnyObject
+        private let assertion: ConcealmentAssertion
         private let lock = NSLock()
         private var continuation: CheckedContinuation<Token, Error>?
         private var settled = false
@@ -206,17 +168,17 @@ enum MenuBarConcealment {
         /// invoked synchronously inside the activate call.
         private var earlyOutcome: Result<Token, Error>?
 
-        init(assertion: AnyObject) {
+        init(assertion: ConcealmentAssertion) {
             self.assertion = assertion
         }
 
-        func finish(error: NSError?) {
+        func finish(error: Error?) {
             lock.lock()
             guard !settled else {
                 lock.unlock()
                 // Settled by timeout already; this late answer must not leave
                 // a stray assertion concealing the bar.
-                if error == nil { _ = assertion.perform(MenuBarConcealment.invalidateSelector) }
+                if error == nil { assertion.invalidate() }
                 return
             }
             settled = true
@@ -226,7 +188,7 @@ enum MenuBarConcealment {
 
             let outcome: Result<Token, Error>
             if let error {
-                _ = assertion.perform(MenuBarConcealment.invalidateSelector)
+                assertion.invalidate()
                 outcome = .failure(Failure.rejected(error.localizedDescription))
             } else {
                 outcome = .success(Token(assertion: assertion))
@@ -267,7 +229,7 @@ enum MenuBarConcealment {
             let cont = continuation
             continuation = nil
             lock.unlock()
-            _ = assertion.perform(MenuBarConcealment.invalidateSelector)
+            assertion.invalidate()
             cont?.resume(throwing: Failure.timedOut)
         }
     }
