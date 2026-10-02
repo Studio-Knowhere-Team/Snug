@@ -38,6 +38,15 @@ enum UsageText {
             : "Right-click the icon to see hidden items and open their menus."
     }
 
+    /// Where to put a Focus icon pinned to the menu bar. macOS 27 only:
+    /// every concealment assertion hides Focus, and macOS brings it back a
+    /// moment after the other icons, pushing anything to its left.
+    static var focusPlacementTip: String? {
+        usesConcealment
+            ? "If you show Focus in the menu bar, hold \u{2318} (Cmd) and drag it to the far left of your menu bar icons. macOS hides it while Snug is closed and brings it back just after Snug opens, which shifts any icons to its left."
+            : nil
+    }
+
     static var accessibilityExplanation: String {
         usesConcealment
             ? "On macOS 27 the menu bar is a single surface, so Snug needs Accessibility to see which icons are in it. Hiding does not work without it."

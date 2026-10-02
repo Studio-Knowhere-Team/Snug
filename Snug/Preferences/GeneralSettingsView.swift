@@ -66,7 +66,14 @@ struct GeneralSettingsView: View {
                             .foregroundStyle(.secondary)
                     }
 
-            
+                    if let focusTip = UsageText.focusPlacementTip {
+                        Label {
+                            Text(focusTip)
+                        } icon: {
+                            Image(systemName: "moon")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 .font(.callout)
                 .padding(.vertical, 4)
