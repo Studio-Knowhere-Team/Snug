@@ -31,6 +31,26 @@ enum CacheMerge {
         return displayName
     }
 
+    /// Number of physical menu-bar items a display name represents:
+    /// `"Dropbox (2)"` → 2, `"Alfred"` → 1. Inverse of the suffix that
+    /// `dedupeByName` renders.
+    static func physicalCount(of displayName: String) -> Int {
+        if let range = displayName.range(of: #" \((\d+)\)$"#, options: .regularExpression) {
+            return Int(displayName[range].dropFirst(2).dropLast(1)) ?? 1
+        }
+        return 1
+    }
+
+    /// Total physical items represented by a deduped cache. Counts and caps
+    /// derived from CGWindowList (`allPushedCount`, `hiddenCount`,
+    /// `postCollapseItemCount`) are in WINDOW units; the cache is in
+    /// name-deduped ENTRY units. Every comparison between the two must go
+    /// through this, or an app owning 2+ same-named items opens a permanent
+    /// phantom gap (entry count < window count forever).
+    static func physicalCount(of entries: [HiddenItemInfo]) -> Int {
+        entries.reduce(0) { $0 + physicalCount(of: $1.name) }
+    }
+
     /// Whether a window-owner name is Control Centre, which hosts third-party
     /// status items on modern macOS — grouping by its name is meaningless.
     /// Both spellings appear depending on system locale.
@@ -142,8 +162,9 @@ enum CacheMerge {
 
         // 3. Gap-gated per-app merge. Only fill the gap between the stable
         //    count and what we already have. Prevents transient per-app
-        //    phantoms from inflating the cache.
-        let gap = max(0, stableCount - next.count)
+        //    phantoms from inflating the cache. Compared in physical-window
+        //    units: a "Name (2)" entry covers two of the stable count.
+        let gap = max(0, stableCount - physicalCount(of: next))
         if gap > 0 && !perAppResolved.isEmpty {
             let existingNamesNow = Set(next.map { baseName(of: $0.name) })
             let newFromApps = perAppResolved.filter {
@@ -156,17 +177,18 @@ enum CacheMerge {
             }
         }
 
-        // 4. Trim cache if it's overshot the stable count. Prefer dropping
-        //    `windowID == 0` entries first (per-app-scan origin; lower
-        //    confidence than CGWindowList-sourced entries with real IDs).
-        if stableCount > 0 && next.count > stableCount {
+        // 4. Trim cache if it's overshot the stable count (in physical
+        //    units). Prefer dropping `windowID == 0` entries first
+        //    (per-app-scan origin; lower confidence than CGWindowList-
+        //    sourced entries with real IDs).
+        if stableCount > 0 && physicalCount(of: next) > stableCount {
             let ranked = next.sorted { a, b in
                 if (a.windowID != 0) != (b.windowID != 0) {
                     return a.windowID != 0
                 }
                 return a.name < b.name
             }
-            next = Array(ranked.prefix(stableCount))
+            next = fill(from: ranked, upTo: stableCount)
                 .sorted { $0.name < $1.name }
         }
 
@@ -205,10 +227,11 @@ enum CacheMerge {
             !freshNames.contains(baseName(of: $0.name)) && isAppRunning($0.ownerPID)
         }
 
-        // Cap at the target count. Prefer hiddenCount on the notched MBP case
-        // where postCollapseItemCount covers behind-notch items invisible here.
+        // Cap at the target count (physical-window units). Prefer hiddenCount
+        // on the notched MBP case where postCollapseItemCount covers
+        // behind-notch items invisible here.
         let target = max(hiddenCount, postCollapseItemCount)
-        let slotsForPreserved = max(0, target - freshInfo.count)
+        let slotsForPreserved = max(0, target - physicalCount(of: freshInfo))
 
         // Rank preserved entries so CGWindowList-sourced (windowID != 0) beat
         // per-app-sourced (windowID == 0) when slots are limited.
@@ -218,8 +241,24 @@ enum CacheMerge {
             }
             return a.name < b.name
         }
-        let keptPreserved = Array(rankedPreserved.prefix(slotsForPreserved))
+        let keptPreserved = fill(from: rankedPreserved, upTo: slotsForPreserved)
 
         return (freshInfo + keptPreserved).sorted { $0.name < $1.name }
+    }
+
+    /// Take entries from `ranked` (best-first) while their cumulative
+    /// physical count fits within `budget`. An entry that doesn't fit is
+    /// skipped, allowing a later smaller entry to use the remaining slots.
+    private static func fill(from ranked: [HiddenItemInfo], upTo budget: Int) -> [HiddenItemInfo] {
+        var kept: [HiddenItemInfo] = []
+        var used = 0
+        for entry in ranked {
+            let count = physicalCount(of: entry.name)
+            if used + count <= budget {
+                kept.append(entry)
+                used += count
+            }
+        }
+        return kept
     }
 }

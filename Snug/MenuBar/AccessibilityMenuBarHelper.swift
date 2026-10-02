@@ -95,6 +95,10 @@ enum AccessibilityMenuBarHelper {
     /// whereas Control Centre's AXExtrasMenuBar reports all children as its own PID.
     private static func findExtraByPID(_ targetPID: pid_t) -> AXUIElement? {
         let app = AXUIElementCreateApplication(targetPID)
+        // Runs on the main actor: a hung target must not stall us for the
+        // AX default (~6 s). Generous vs the 0.1 s scan timeout because a
+        // press is user-initiated and worth waiting a little for.
+        AXUIElementSetMessagingTimeout(app, 0.5)
 
         var extrasBarValue: AnyObject?
         let barResult = AXUIElementCopyAttributeValue(
@@ -167,10 +171,12 @@ enum AccessibilityMenuBarHelper {
 
     /// Pre-fetched app metadata for the off-main per-app AX scan.
     /// Carries only Sendable value types so it can cross actor boundaries.
+    /// Icons are deliberately NOT prepared here — only the handful of apps
+    /// that actually vend hidden extras need one, and rendering an icon
+    /// for every running app (~50–150) per scan is wasted main-actor work.
     struct CandidateApp: Sendable {
         let pid: pid_t
         let name: String
-        let icon: NSImage?
     }
 
     /// Enumerate status items by walking every running application and asking
@@ -204,8 +210,7 @@ enum AccessibilityMenuBarHelper {
                 else { return nil }
                 return CandidateApp(
                     pid: app.processIdentifier,
-                    name: app.localizedName ?? "Unknown",
-                    icon: app.icon?.scaled(to: NSSize(width: 16, height: 16))
+                    name: app.localizedName ?? "Unknown"
                 )
             }
 
@@ -213,13 +218,28 @@ enum AccessibilityMenuBarHelper {
         // worker can read it from the detached task.
         let widgets = systemWidgetNames
 
-        return await Task.detached(priority: .userInitiated) {
+        let matched = await Task.detached(priority: .userInitiated) {
             walkExtrasByApp(
                 separatorX: separatorX,
                 candidates: candidates,
                 systemWidgetNames: widgets
             )
         }.value
+
+        // Resolve icons on the main actor for matched apps only (typically
+        // a handful, vs every running app).
+        return matched.map { entry in
+            guard let app = NSRunningApplication(processIdentifier: entry.ownerPID),
+                  let icon = app.icon?.scaled(to: NSSize(width: 16, height: 16))
+            else { return entry }
+            return HiddenItemInfo(
+                name: entry.name,
+                icon: icon,
+                frame: entry.frame,
+                windowID: entry.windowID,
+                ownerPID: entry.ownerPID
+            )
+        }
     }
 
     /// Off-main worker for the per-app `AXExtrasMenuBar` scan. Called only
@@ -283,7 +303,7 @@ enum AccessibilityMenuBarHelper {
 
                 entries.append(HiddenItemInfo(
                     name: name,
-                    icon: candidate.icon,
+                    icon: nil,  // resolved on main for matched apps only
                     frame: frame,
                     windowID: 0,
                     ownerPID: candidate.pid
@@ -473,5 +493,77 @@ enum AccessibilityMenuBarHelper {
         guard result == .success else { return nil }
         let str = value as? String
         return (str?.isEmpty == false) ? str : nil
+    }
+}
+
+// MARK: - macOS 27 inventory
+
+extension AccessibilityMenuBarHelper {
+
+    /// Pre-fetched app metadata for the off-main inventory walk.
+    struct InventoryCandidate: Sendable {
+        let pid: pid_t
+        let bundleID: String?
+        let name: String
+    }
+
+    /// Every status item every running app exposes under `AXExtrasMenuBar`.
+    ///
+    /// On macOS 27 this is the ONLY way to enumerate menu bar items:
+    /// `CGWindowListCopyWindowInfo` reports no per-item windows at all (the
+    /// bar is one Window Server surface). Needs Accessibility just to read.
+    ///
+    /// Only `.app` bundles are asked — XPC and WebKit helpers never own
+    /// status items and each would otherwise sit out the messaging timeout.
+    /// Concealed items are still reported, with stale or zero frames, which
+    /// is what lets the collapsed badge stay accurate.
+    static func inventory() async -> [AXExtraItem] {
+        guard isGranted else { return [] }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let candidates: [InventoryCandidate] = NSWorkspace.shared.runningApplications
+            .filter { $0.processIdentifier != ownPID && $0.bundleURL?.pathExtension == "app" }
+            .map { InventoryCandidate(pid: $0.processIdentifier,
+                                      bundleID: $0.bundleIdentifier,
+                                      name: $0.localizedName ?? "Unknown") }
+        return await Task.detached(priority: .userInitiated) {
+            walkInventory(candidates)
+        }.value
+    }
+
+    nonisolated private static func walkInventory(_ candidates: [InventoryCandidate]) -> [AXExtraItem] {
+        var found: [AXExtraItem] = []
+        for candidate in candidates {
+            found.append(contentsOf: extras(ofPID: candidate.pid,
+                                            bundleID: candidate.bundleID,
+                                            name: candidate.name))
+        }
+        return found.sorted { $0.frame.minX < $1.frame.minX }
+    }
+
+    /// One app's extras. `nonisolated` so both the inventory walk and the
+    /// activation poll can call it off the main actor.
+    nonisolated static func extras(ofPID pid: pid_t, bundleID: String?, name: String) -> [AXExtraItem] {
+        let axApp = AXUIElementCreateApplication(pid)
+        // One hung app must not stall the whole walk for the AX default (~6 s).
+        AXUIElementSetMessagingTimeout(axApp, 0.1)
+
+        var barValue: AnyObject?
+        guard AXUIElementCopyAttributeValue(axApp, "AXExtrasMenuBar" as CFString, &barValue) == .success,
+              let barRef = barValue, CFGetTypeID(barRef) == AXUIElementGetTypeID()
+        else { return [] }
+        // swiftlint:disable:next force_cast — type ID checked above
+        let bar = barRef as! AXUIElement
+
+        var childrenValue: AnyObject?
+        AXUIElementCopyAttributeValue(bar, kAXChildrenAttribute as CFString, &childrenValue)
+        guard let children = childrenValue as? [AXUIElement] else { return [] }
+
+        return children.map { child in
+            AXExtraItem(ownerPID: pid,
+                        bundleID: bundleID,
+                        appName: name,
+                        frame: axFrame(of: child),
+                        title: axStringAttribute(child, kAXTitleAttribute))
+        }
     }
 }

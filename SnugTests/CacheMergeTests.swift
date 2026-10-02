@@ -87,6 +87,59 @@ final class CacheMergeTests: XCTestCase {
         XCTAssertEqual(result.last?.windowID, 50)
     }
 
+    func testPhysicalCount_invertsDedupeSuffix() {
+        XCTAssertEqual(CacheMerge.physicalCount(of: "Alfred"), 1)
+        XCTAssertEqual(CacheMerge.physicalCount(of: "Dropbox (2)"), 2)
+        XCTAssertEqual(CacheMerge.physicalCount(of: "App (1.5)"), 1)  // non-integer: not a count
+        XCTAssertEqual(CacheMerge.physicalCount(of: [
+            info("Dropbox (2)", pid: 5, wid: 50),
+            info("Alfred", pid: 1, wid: 10),
+        ]), 3)
+    }
+
+    /// An app owning 2+ same-named items dedupes to one "Name (N)" entry.
+    /// The gap must be computed in physical-window units, or such an app
+    /// leaves a permanent gap that invites the flaky per-app scan (and its
+    /// phantoms) on every discovery pass.
+    func testMultiItemApp_leavesNoGapForPhantoms() {
+        // 5 real single-item apps + Dropbox with 2 items = 7 windows, 6 entries.
+        var cache = Array(sixRealItems().prefix(5))
+        cache.append(info("Dropbox (2)", pid: 900, wid: 90))
+        cache.sort { $0.name < $1.name }
+
+        let next = CacheMerge.applyPostCollapseDiscovery(
+            cache: cache,
+            stableCount: 7,  // CGWindowList counts 7 physical windows
+            newItemsByProcess: [],
+            perAppResolved: threePhantoms(),
+            isAppRunning: allRunning
+        )
+        XCTAssertEqual(next.map(\.name), cache.map(\.name),
+            "gap is 0 in physical units — no phantom admitted")
+    }
+
+    /// The expand-refresh cap must also count "Name (N)" entries in
+    /// physical units, both for fresh items and preserved ones.
+    func testRefreshAfterExpand_capCountsMultiItemEntries() {
+        // Fresh scan resolves 5 singles + a two-item app: 7 physical.
+        var fresh = Array(sixRealItems().prefix(5))
+        fresh.append(info("Dropbox (2)", pid: 900, wid: 90))
+
+        // A stale preserved phantom should find no slot under target 7.
+        let cache = fresh + [info("Phantom", pid: 999, wid: 0)]
+
+        let refreshed = CacheMerge.applyRefreshAfterExpand(
+            cache: cache,
+            freshInfo: fresh,
+            hiddenCount: 7,
+            postCollapseItemCount: 7,
+            isAppRunning: allRunning
+        )
+        XCTAssertFalse(refreshed.contains { $0.name == "Phantom" },
+            "fresh items fill all 7 physical slots — no room for the phantom")
+        XCTAssertEqual(refreshed.count, 6)
+    }
+
     // MARK: - Post-collapse reconciliation
 
     func testStableState_postCollapseDoesNothing() {

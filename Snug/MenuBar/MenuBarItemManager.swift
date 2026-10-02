@@ -31,6 +31,21 @@ final class MenuBarItemManager {
                 self?.bundleIDCache.removeAll(keepingCapacity: true)
             }
         }
+
+        // Drop a quit app's PID → bundleID entry so the cache doesn't
+        // accumulate dead PIDs (and can't serve a stale bundleID if the
+        // PID is recycled) over long uptimes.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil, queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey]
+                as? NSRunningApplication else { return }
+            let pid = app.processIdentifier
+            Task { @MainActor in
+                self?.bundleIDCache.removeValue(forKey: pid)
+            }
+        }
     }
 
     // MARK: - Discovery
@@ -99,6 +114,26 @@ final class MenuBarItemManager {
 
         // Sort left-to-right by position
         items = discovered.sorted { $0.frame.maxX < $1.frame.maxX }
+    }
+
+    /// Frame of a single window, read without a full window-list scan.
+    /// Returns nil when the window no longer exists (or `windowID` is 0).
+    /// The activate/restore polling paths call this every 50 ms — a scoped
+    /// query is a fraction of the cost of parsing the whole desktop's
+    /// window list just to read one item's X.
+    func frame(ofWindowID windowID: CGWindowID) -> CGRect? {
+        guard windowID != 0,
+              let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID)
+                as? [[String: Any]],
+              let window = list.first,
+              let boundsDict = window[kCGWindowBounds as String] as? [String: CGFloat]
+        else { return nil }
+        return CGRect(
+            x: boundsDict["X"] ?? 0,
+            y: boundsDict["Y"] ?? 0,
+            width: boundsDict["Width"] ?? 0,
+            height: boundsDict["Height"] ?? 0
+        )
     }
 
     // MARK: - Bundle ID Resolution

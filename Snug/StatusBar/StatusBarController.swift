@@ -1,7 +1,7 @@
 import AppKit
 
 @MainActor
-final class StatusBarController: NSObject {
+final class StatusBarController: NSObject, NSMenuDelegate {
 
     // MARK: - Status Items
     //
@@ -63,6 +63,23 @@ final class StatusBarController: NSObject {
     /// and sometimes dozens of times during rapid display state churn. We
     /// only want one rediscovery when the storm settles.
     private var screenChangeCoalesce: DispatchWorkItem?
+
+    /// Last observed Accessibility-permission state, used to detect the
+    /// false→true transition when the user grants permission in System
+    /// Settings after launch.
+    private var lastKnownAXGranted = AccessibilityMenuBarHelper.isGranted
+
+    /// Coalesces the `com.apple.accessibility.api` distributed
+    /// notification, which fires for EVERY app's TCC accessibility change,
+    /// not just ours.
+    private var axPermissionCoalesce: DispatchWorkItem?
+
+    /// Pending one-shot follow-up discovery, scheduled when a pass records
+    /// a pending count DECREASE. The stability gate needs a second matching
+    /// observation before the badge can drop; without this the confirmation
+    /// waits for the next event or the 60 s heartbeat, leaving the badge
+    /// overcounting for up to a minute after a hidden app quits.
+    private var confirmDiscoveryCoalesce: DispatchWorkItem?
 
     /// Last-observed set of `NSScreen.screens` frames. A `screenParameters`
     /// notification whose post-debounce screen set equals this is a
@@ -242,18 +259,38 @@ final class StatusBarController: NSObject {
             object: nil
         )
 
-        // Safety-net heartbeat. 60 s is long enough that the steady-state
-        // cost is negligible and the coalesced tolerance lets macOS batch
-        // wakeups; short enough that a missed launch notification or a
-        // lazily-vended AX extra gets picked up within a minute.
-        let heartbeat = Timer.scheduledTimer(
-            withTimeInterval: 60,
-            repeats: true
-        ) { [weak self] _ in
-            Task { @MainActor in self?.reconcile() }
-        }
-        heartbeat.tolerance = 10
-        heartbeatTimer = heartbeat
+        // React when Accessibility permission is granted after launch.
+        // Names can only be AX-resolved, and on a fresh install the startup
+        // capture runs before the user has granted permission — without
+        // this hook the right-click menu stays empty until the next manual
+        // expand/collapse. macOS posts this distributed notification on any
+        // app's TCC accessibility change; the handler debounces and acts
+        // only on our own false→true transition.
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(accessibilityAPIChanged),
+            name: NSNotification.Name("com.apple.accessibility.api"),
+            object: nil
+        )
+
+        // Pause the heartbeat while displays sleep — there's nobody to
+        // reconcile for, and a 60 s timer would otherwise wake the app all
+        // night. On wake, reconcile immediately (state may have changed
+        // while asleep) and resume the cadence.
+        workspaceCenter.addObserver(
+            self,
+            selector: #selector(screensDidSleep),
+            name: NSWorkspace.screensDidSleepNotification,
+            object: nil
+        )
+        workspaceCenter.addObserver(
+            self,
+            selector: #selector(screensDidWake),
+            name: NSWorkspace.screensDidWakeNotification,
+            object: nil
+        )
+
+        startHeartbeat()
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self else { return }
@@ -265,7 +302,7 @@ final class StatusBarController: NSObject {
             let hidden = self.itemsLeftOfSeparator()
             self.hasCapturedNaturalState = true
             self.cachedHiddenItems = hidden
-            self.cachedHiddenItemInfo = AccessibilityMenuBarHelper.resolveItems(for: hidden)
+            self.cachedHiddenItemInfo = self.resolveAtNaturalWidth(hidden)
             snugLog(" setup: resolved %d items at natural width: %@",
                   self.cachedHiddenItemInfo.count,
                   self.cachedHiddenItemInfo.map { $0.name }.joined(separator: ", "))
@@ -382,12 +419,24 @@ final class StatusBarController: NSObject {
         currentSnapshot.totalCount
     }
 
+    /// State the toggle icon was last rendered for. `count` is normalized
+    /// to -1 when expanded (the expanded icon has no badge, so count
+    /// changes while expanded must not trigger a redraw).
+    private var lastRenderedIconState: (collapsed: Bool, count: Int)?
+
     private func updateToggleIcon(animated: Bool = true) {
+        guard let button = toggleItem.button else { return }
+
+        // Skip the redraw + fade when nothing visible changed — this runs
+        // on every discovery pass, including idle heartbeat ticks.
+        let state = (collapsed: isCollapsed,
+                     count: isCollapsed ? hiddenItemCount : -1)
+        if let last = lastRenderedIconState, last == state { return }
+        lastRenderedIconState = state
+
         let newImage = isCollapsed
             ? StatusBarIcon.collapsed(count: hiddenItemCount)
             : StatusBarIcon.expanded()
-
-        guard let button = toggleItem.button else { return }
 
         if animated {
             button.wantsLayer = true
@@ -437,6 +486,10 @@ final class StatusBarController: NSObject {
             let toRestore = promotedItems
             promotedItems = []
             isRestoring = true
+            // Release the toggle for the restore duration — the deferred
+            // collapse below honors this click's intent, and clicks arriving
+            // mid-restore are absorbed by the isRestoring guard above.
+            isToggling = false
             Task { @MainActor [weak self] in
                 await self?.restorePromotedPositions(toRestore)
                 self?.isRestoring = false
@@ -463,7 +516,7 @@ final class StatusBarController: NSObject {
 
         // Resolve names while items are still on-screen (AX needs visible positions).
         if !isCollapsed && cachedHiddenItemInfo.isEmpty {
-            cachedHiddenItemInfo = AccessibilityMenuBarHelper.resolveItems(for: cachedHiddenItems)
+            cachedHiddenItemInfo = resolveAtNaturalWidth(cachedHiddenItems)
             snugLog(" collapseMenuBar: resolved %d item names: %@",
                   cachedHiddenItemInfo.count,
                   cachedHiddenItemInfo.map { $0.name }.joined(separator: ", "))
@@ -530,6 +583,17 @@ final class StatusBarController: NSObject {
             self.pendingCountReading = gate.newPending
             let stableCount = self.postCollapseItemCount
 
+            // A pending DECREASE usually means a hidden app quit. Schedule
+            // the gate's confirming observation in ~1 s instead of leaving
+            // it to the 60 s heartbeat, so the badge drops promptly. A
+            // transient undercount simply fails confirmation on the recheck
+            // (observed == current clears the pending), so this does not
+            // weaken the gate. Increases are deliberately NOT fast-tracked:
+            // inflation is the direction the gate exists to distrust.
+            if let pending = gate.newPending, pending < stableCount {
+                self.scheduleConfirmingDiscovery()
+            }
+
             // Resolve items discovered post-collapse that weren't in the
             // natural-width scan (typically behind-notch items whose windows
             // only become enumerable once pushed off-screen).
@@ -537,9 +601,12 @@ final class StatusBarController: NSObject {
             let newItems = allPushed.filter { !knownIDs.contains($0.windowID) }
             let newInfo = newItems.isEmpty ? [] : Self.resolveItemsByProcess(newItems)
 
-            let isAppRunning: (pid_t) -> Bool = {
-                NSRunningApplication(processIdentifier: $0) != nil
-            }
+            // One process-table snapshot per pass — a per-item
+            // NSRunningApplication lookup is an XPC round-trip each.
+            let runningPIDs = Set(
+                NSWorkspace.shared.runningApplications.map(\.processIdentifier)
+            )
+            let isAppRunning: (pid_t) -> Bool = { runningPIDs.contains($0) }
 
             // Reconcile: prune quit apps, merge CGWindowList-sourced items,
             // trim any overshoot past the stable count.
@@ -562,8 +629,11 @@ final class StatusBarController: NSObject {
             // separator, with zero AX frames. Gating it on the gap to the
             // STABLE count means we don't add phantoms when the cache is
             // already complete: during a transient, the stable count hasn't
-            // moved, so the gap is 0 and the scan isn't consulted.
-            let gap = max(0, stableCount - merged.count)
+            // moved, so the gap is 0 and the scan isn't consulted. The gap
+            // is in physical-window units ("Name (2)" covers two), matching
+            // stableCount — else a multi-item app leaves a permanent gap
+            // that re-runs this scan every pass.
+            let gap = max(0, stableCount - CacheMerge.physicalCount(of: merged))
             if gap > 0 {
                 let toggleX = self.toggleItem.button?.window?.frame.origin.x
                     ?? CGFloat.greatestFiniteMagnitude
@@ -596,6 +666,20 @@ final class StatusBarController: NSObject {
             // Refresh the icon if the count may have changed.
             self.updateToggleIcon()
         }
+    }
+
+    /// Resolve names for hidden items captured at natural width. Prefers
+    /// the AX position scan (individual names; the only way to name
+    /// Control-Centre-hosted items). Without Accessibility, falls back to
+    /// process metadata — app name + app icon need no permission — so the
+    /// right-click menu is useful before the user grants access.
+    /// Control-Centre-owned windows can't be named in the fallback; they
+    /// surface as an aggregate "N system items" line in the menu instead.
+    private func resolveAtNaturalWidth(_ items: [MenuBarItem]) -> [HiddenItemInfo] {
+        if AccessibilityMenuBarHelper.isGranted {
+            return AccessibilityMenuBarHelper.resolveItems(for: items)
+        }
+        return Self.resolveItemsByProcess(items)
     }
 
     /// Resolve hidden item info using process metadata (for items not resolvable via AX position).
@@ -664,14 +748,18 @@ final class StatusBarController: NSObject {
         hasCapturedNaturalState = true
         cachedHiddenItems = hidden
 
-        let freshInfo = AccessibilityMenuBarHelper.resolveItems(for: hidden)
+        let freshInfo = resolveAtNaturalWidth(hidden)
         let countBefore = cachedHiddenItemInfo.count
+        // One process-table snapshot per pass (see postCollapseDiscovery).
+        let runningPIDs = Set(
+            NSWorkspace.shared.runningApplications.map(\.processIdentifier)
+        )
         cachedHiddenItemInfo = CacheMerge.applyRefreshAfterExpand(
             cache: cachedHiddenItemInfo,
             freshInfo: freshInfo,
             hiddenCount: hidden.count,
             postCollapseItemCount: postCollapseItemCount,
-            isAppRunning: { NSRunningApplication(processIdentifier: $0) != nil }
+            isAppRunning: { runningPIDs.contains($0) }
         )
         // Only log when the cache count actually moved — steady-state
         // expand/collapse cycles on an unchanged menu bar stay silent.
@@ -690,7 +778,10 @@ final class StatusBarController: NSObject {
     private func synthesizeSnapshot(width: MenuBarSnapshot.Width) {
         currentSnapshot = MenuBarSnapshot(
             items: cachedHiddenItemInfo,
-            totalCount: max(cachedHiddenItemInfo.count, postCollapseItemCount),
+            totalCount: max(
+                CacheMerge.physicalCount(of: cachedHiddenItemInfo),
+                postCollapseItemCount
+            ),
             capturedAt: Date(),
             capturedWidth: width
         )
@@ -750,14 +841,17 @@ final class StatusBarController: NSObject {
 
     private func showContextMenu() {
         let menu = NSMenu()
+        menu.delegate = self
 
-        // Show all hidden items when collapsed. Read through currentSnapshot
-        // so the menu built here is atomic with respect to any ongoing
+        // Show all hidden items when collapsed. Read the snapshot once so
+        // the menu built here is atomic with respect to any ongoing
         // discovery — a mid-discovery mutation cannot tear the items list.
-        let allItems = isCollapsed ? currentSnapshot.items : []
+        let snapshot = currentSnapshot
+        let allItems = isCollapsed ? snapshot.items : []
+        let axGranted = AccessibilityMenuBarHelper.isGranted
 
-        snugLog(" showContextMenu: items=%d, isCollapsed=%d",
-              allItems.count, isCollapsed ? 1 : 0)
+        snugLog(" showContextMenu: items=%d, isCollapsed=%d, ax=%d",
+              allItems.count, isCollapsed ? 1 : 0, axGranted ? 1 : 0)
 
         for info in allItems {
             let menuItem = NSMenuItem(
@@ -773,8 +867,38 @@ final class StatusBarController: NSObject {
             menu.addItem(menuItem)
         }
 
-        if !allItems.isEmpty {
+        // Without Accessibility, Control-Centre-hosted items (Wi-Fi,
+        // Battery, behind-notch items…) can't be individually named —
+        // CGWindowList reports them all as owned by Control Centre. Show
+        // them as one disabled aggregate line so the menu still accounts
+        // for everything the badge counts.
+        var itemRowCount = allItems.count
+        if isCollapsed && !axGranted {
+            let unnamed = snapshot.totalCount
+                - CacheMerge.physicalCount(of: allItems)
+            if unnamed > 0 {
+                let label = unnamed == 1
+                    ? "1 system item"
+                    : "\(unnamed) system items"
+                // No action → NSMenu's auto-enablement renders it disabled.
+                menu.addItem(NSMenuItem(title: label, action: nil, keyEquivalent: ""))
+                itemRowCount += 1
+            }
+        }
+
+        if itemRowCount > 0 {
             menu.addItem(NSMenuItem.separator())
+        }
+
+        if !axGranted {
+            let grantItem = NSMenuItem(
+                title: "Grant Accessibility Access…",
+                action: #selector(grantAccessibilityClicked),
+                keyEquivalent: ""
+            )
+            grantItem.target = self
+            grantItem.toolTip = "Lets Snug name system items and open hidden items directly from this menu."
+            menu.addItem(grantItem)
         }
 
         let prefsItem = NSMenuItem(
@@ -794,8 +918,14 @@ final class StatusBarController: NSObject {
 
         toggleItem.menu = menu
         toggleItem.button?.performClick(nil)
-        DispatchQueue.main.async { [weak self] in
-            self?.toggleItem.menu = nil
+    }
+
+    /// Detach the menu once it has actually closed. Clearing it on the next
+    /// run-loop turn raced the menu's close animation and left each menu's
+    /// hosted layer tree behind (~6 MB per right-click over long uptimes).
+    func menuDidClose(_ menu: NSMenu) {
+        if toggleItem.menu === menu {
+            toggleItem.menu = nil
         }
     }
 
@@ -817,6 +947,14 @@ final class StatusBarController: NSObject {
     /// failures seen in production logs on Flux: the press fired before
     /// the AX tree had caught up with the post-drag window position.
     func activateHiddenItem(_ info: HiddenItemInfo) {
+        // Without Accessibility we can't Cmd+drag or AXPress another app's
+        // status item — the best fallback is to expand so the user can
+        // click the real item themselves.
+        guard AccessibilityMenuBarHelper.isGranted else {
+            if isCollapsed { expandCollapseIfNeeded() }
+            return
+        }
+
         guard !isActivatingItem else { return }
         isActivatingItem = true
 
@@ -841,9 +979,8 @@ final class StatusBarController: NSObject {
             // caused stale-element press failures.
             await self.pollUntilStable(windowID: info.windowID, timeoutMillis: 600)
 
-            self.itemManager.refreshItems()
-            let freshFrame = self.itemManager.items
-                .first(where: { $0.windowID == info.windowID })?.frame ?? info.frame
+            let liveFrame = self.itemManager.frame(ofWindowID: info.windowID)
+            let freshFrame = liveFrame ?? info.frame
 
             let sepX = self.separatorOriginX
             let targetX = sepX - 10
@@ -852,7 +989,13 @@ final class StatusBarController: NSObject {
             snugLog(" activateHiddenItem: item at x=%.0f, separator at x=%.0f, target x=%.0f",
                   freshFrame.midX, sepX, targetX)
 
-            if abs(freshFrame.midX - targetX) > 30 {
+            // Drag only from a live CGWindowList frame. The info.frame
+            // fallback can be .zero (per-app-scan entries, windowID == 0)
+            // or a pushed off-screen position (post-collapse discovery) —
+            // a synthetic Cmd+drag from either would sweep across the menu
+            // bar or grab a different item. Without the drag, pressItem
+            // below still opens the item's menu at its real position.
+            if let liveFrame, abs(liveFrame.midX - targetX) > 30 {
                 // Remember where this item *was* so the next collapse can
                 // restore it. Skip when windowID is 0 (per-app-resolved
                 // behind-notch entries — we can't track them via
@@ -893,9 +1036,8 @@ final class StatusBarController: NSObject {
 
             // Re-resolve frame once more so `pressItem`'s position fallback
             // uses the post-drag location.
-            self.itemManager.refreshItems()
-            let pressFrame = self.itemManager.items
-                .first(where: { $0.windowID == info.windowID })?.frame ?? freshFrame
+            let pressFrame = self.itemManager.frame(ofWindowID: info.windowID)
+                ?? freshFrame
 
             // Press with retry. `AXUIElementPerformAction` returns
             // kAXErrorInvalidUIElement (-25204) when the element has been
@@ -932,9 +1074,7 @@ final class StatusBarController: NSObject {
         var stableReads = 0
         for _ in 0..<steps {
             try? await Task.sleep(for: .milliseconds(50))
-            itemManager.refreshItems()
-            let currentX = itemManager.items
-                .first(where: { $0.windowID == windowID })?.frame.midX
+            let currentX = itemManager.frame(ofWindowID: windowID)?.midX
             if let currentX, let last = lastX, abs(currentX - last) < 1 {
                 stableReads += 1
                 if stableReads >= 2 { return }
@@ -957,12 +1097,10 @@ final class StatusBarController: NSObject {
     private func restorePromotedPositions(_ items: [PromotedItem]) async {
         guard !items.isEmpty else { return }
         for item in items {
-            itemManager.refreshItems()
-            guard let current = itemManager.items
-                .first(where: { $0.windowID == item.windowID }) else {
+            guard let currentX = itemManager
+                .frame(ofWindowID: item.windowID)?.midX else {
                 continue
             }
-            let currentX = current.frame.midX
             if abs(currentX - item.originalX) < 5 { continue }
 
             snugLog(" restorePromoted: wid=%d %.0f → %.0f",
@@ -975,6 +1113,18 @@ final class StatusBarController: NSObject {
                     menuBarY: item.menuBarY
                 )
             }.value
+
+            // Wait for the item to arrive before the caller extends the
+            // separator — moveItem is fire-and-forget, and items can need
+            // >300 ms to settle after a drag (see activateHiddenItem).
+            // Collapsing mid-settle drops the item at an arbitrary X that
+            // macOS then persists.
+            await pollUntilNear(
+                windowID: item.windowID,
+                targetX: item.originalX,
+                toleranceX: 5,
+                timeoutMillis: 600
+            )
         }
     }
 
@@ -989,9 +1139,7 @@ final class StatusBarController: NSObject {
         let steps = max(1, timeoutMillis / 50)
         for _ in 0..<steps {
             try? await Task.sleep(for: .milliseconds(50))
-            itemManager.refreshItems()
-            if let currentX = itemManager.items
-                .first(where: { $0.windowID == windowID })?.frame.midX,
+            if let currentX = itemManager.frame(ofWindowID: windowID)?.midX,
                abs(currentX - targetX) < toleranceX {
                 return
             }
@@ -1000,6 +1148,10 @@ final class StatusBarController: NSObject {
 
     @objc private func openPreferences() {
         SettingsOpener.open()
+    }
+
+    @objc private func grantAccessibilityClicked() {
+        AccessibilityMenuBarHelper.openAccessibilitySettings()
     }
 
     // MARK: - Preference Change Handlers
@@ -1052,6 +1204,41 @@ final class StatusBarController: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: item)
     }
 
+    /// One-shot follow-up discovery to confirm (or discard) a pending
+    /// count decrease. Coalesced: a burst of terminate events extends the
+    /// single scheduled pass rather than stacking passes.
+    private func scheduleConfirmingDiscovery() {
+        confirmDiscoveryCoalesce?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.isCollapsed else { return }
+            self.postCollapseDiscovery()
+        }
+        confirmDiscoveryCoalesce = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: item)
+    }
+
+    // MARK: - Accessibility Permission
+
+    /// Fires on any app's TCC accessibility change. Debounce (the grant
+    /// dialog flow can post several), then refresh names if *our* grant
+    /// just appeared. While collapsed, `reconcile` routes to
+    /// `postCollapseDiscovery`, whose per-app AX scan (gap > 0 against an
+    /// empty cache) resolves names without needing an expand/collapse.
+    @objc private func accessibilityAPIChanged() {
+        axPermissionCoalesce?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let granted = AccessibilityMenuBarHelper.isGranted
+            let wasGranted = self.lastKnownAXGranted
+            self.lastKnownAXGranted = granted
+            guard granted, !wasGranted else { return }
+            snugLog(" accessibility permission granted — refreshing item names")
+            self.reconcile()
+        }
+        axPermissionCoalesce = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: item)
+    }
+
     /// Heartbeat reconciliation. Runs every ~60 s; only emits a log line
     /// if the reconciled state actually differs from the current snapshot.
     /// Covers categories NSWorkspace observers miss: LaunchAgents already
@@ -1071,6 +1258,33 @@ final class StatusBarController: NSObject {
         if countBefore != countAfter {
             snugLog(" reconcile: count %d → %d", countBefore, countAfter)
         }
+    }
+
+    /// Safety-net heartbeat. 60 s is long enough that the steady-state
+    /// cost is negligible and the coalesced tolerance lets macOS batch
+    /// wakeups; short enough that a missed launch notification or a
+    /// lazily-vended AX extra gets picked up within a minute. Paused while
+    /// displays sleep (see screensDidSleep/screensDidWake).
+    private func startHeartbeat() {
+        heartbeatTimer?.invalidate()
+        let heartbeat = Timer.scheduledTimer(
+            withTimeInterval: 60,
+            repeats: true
+        ) { [weak self] _ in
+            Task { @MainActor in self?.reconcile() }
+        }
+        heartbeat.tolerance = 10
+        heartbeatTimer = heartbeat
+    }
+
+    @objc private func screensDidSleep() {
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = nil
+    }
+
+    @objc private func screensDidWake() {
+        startHeartbeat()
+        reconcile()
     }
 
     // MARK: - Screen Changes
@@ -1109,7 +1323,10 @@ final class StatusBarController: NSObject {
         // Positions can still be stale, so force a re-capture on next collapse.
         hasCapturedNaturalState = false
         synthesizeSnapshot(width: isCollapsed ? .collapsed : .natural)
-        isActivatingItem = false
+        // Do NOT reset isActivatingItem here: an activation task may still
+        // be mid-flight (polling waits + drag), and clearing its guard lets
+        // a second activation interleave synthetic drags with the first.
+        // The task's defer always clears the flag itself.
         updateCollapseLength()
 
         if isCollapsed {

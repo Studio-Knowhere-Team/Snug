@@ -89,7 +89,7 @@ struct OnboardingView: View {
 
             VStack(alignment: .leading, spacing: 14) {
                 Label {
-                    Text("Hold \u{2318} (Cmd) and drag menu bar icons to the left of the open circle to hide them.")
+                    Text(UsageText.dragToHide)
                 } icon: {
                     Image(systemName: "arrow.left.arrow.right")
                         .foregroundStyle(.blue)
@@ -97,7 +97,7 @@ struct OnboardingView: View {
                 }
 
                 Label {
-                    Text("Click the icon to toggle and the circle splits open or closes shut.")
+                    Text(UsageText.toggle)
                 } icon: {
                     Image(systemName: "circle.lefthalf.filled")
                         .foregroundStyle(.blue)
@@ -105,7 +105,7 @@ struct OnboardingView: View {
                 }
 
                 Label {
-                    Text("When closed, the filled circle shows how many icons are hidden.")
+                    Text(UsageText.count)
                 } icon: {
                     Image(systemName: "number")
                         .foregroundStyle(.blue)
@@ -113,7 +113,7 @@ struct OnboardingView: View {
                 }
 
                 Label {
-                    Text("Right-click the icon to see hidden items and open their menus.")
+                    Text(UsageText.rightClick)
                 } icon: {
                     Image(systemName: "cursorarrow.click.2")
                         .foregroundStyle(.blue)
@@ -164,12 +164,12 @@ struct OnboardingView: View {
                 .font(.title.bold())
 
             if accessibilityGranted {
-                Text("All set! Snug can now show the names of your hidden icons.")
+                Text(UsageText.accessibilityGrantedNote)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             } else {
-                Text("Snug uses Accessibility to read the names of your hidden icons and let you open their menus from the right-click menu.")
+                Text(UsageText.accessibilityExplanation)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)

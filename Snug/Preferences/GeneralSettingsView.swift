@@ -46,14 +46,14 @@ struct GeneralSettingsView: View {
             Section {
                 VStack(alignment: .leading, spacing: 8) {
                     Label {
-                        Text("Hold \u{2318} (Cmd) and drag menu bar icons to the left of the open circle.")
+                        Text(UsageText.dragToHide)
                     } icon: {
                         Image(systemName: "arrow.left.arrow.right")
                             .foregroundStyle(.secondary)
                     }
 
                     Label {
-                        Text("Click the icon to toggle and the circle splits open or closes shut.")
+                        Text(UsageText.toggle)
                     } icon: {
                         Image(systemName: "circle.lefthalf.filled")
                             .foregroundStyle(.secondary)
@@ -98,7 +98,7 @@ struct GeneralSettingsView: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("Enables showing names of hidden menu bar items when right-clicking the toggle.")
+                    Text(UsageText.accessibilitySettingsNote)
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
