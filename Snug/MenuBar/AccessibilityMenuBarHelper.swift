@@ -514,21 +514,15 @@ extension AccessibilityMenuBarHelper {
     /// `CGWindowListCopyWindowInfo` reports no per-item windows at all (the
     /// bar is one Window Server surface). Needs Accessibility just to read.
     ///
-    /// Only `.app` bundles that may own status items are asked. XPC
-    /// helpers and background-only (`.prohibited`) processes — Firefox
-    /// content processes, updaters, crash reporters — never do, and each
-    /// would otherwise sit out the messaging timeout. Concealed items are
-    /// still reported, with stale or zero frames, which is what lets the
-    /// collapsed badge stay accurate.
+    /// Only `.app` bundles are asked — XPC and WebKit helpers never own
+    /// status items and each would otherwise sit out the messaging timeout.
+    /// Concealed items are still reported, with stale or zero frames, which
+    /// is what lets the collapsed badge stay accurate.
     static func inventory() async -> [AXExtraItem] {
         guard isGranted else { return [] }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let candidates: [InventoryCandidate] = NSWorkspace.shared.runningApplications
-            .filter {
-                $0.processIdentifier != ownPID
-                    && $0.activationPolicy != .prohibited
-                    && $0.bundleURL?.pathExtension == "app"
-            }
+            .filter { $0.processIdentifier != ownPID && $0.bundleURL?.pathExtension == "app" }
             .map { InventoryCandidate(pid: $0.processIdentifier,
                                       bundleID: $0.bundleIdentifier,
                                       name: $0.localizedName ?? "Unknown") }

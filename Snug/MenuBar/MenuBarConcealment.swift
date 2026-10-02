@@ -32,6 +32,10 @@ import AppKit
 /// - Hiding is per app: all of an app's items hide or show together.
 /// - While an assertion is live, MenuBarAgent ignores clicks on the clock, so
 ///   Notification Center cannot be opened from the menu bar.
+/// - Some Control Centre items are concealed by ANY live assertion, whatever
+///   it allows: the pinned Focus module (measured: bundle IDs and system item
+///   IDs up to 65535 make no difference) and, per Ice, the camera/microphone
+///   indicator.
 ///
 /// The private classes are reached through `ConcealmentAssertion`, a small
 /// Objective-C bridge that resolves every class and selector at runtime, so
@@ -150,7 +154,8 @@ enum MenuBarConcealment {
 
         let pending = PendingActivation(assertion: assertion)
         snugLog(" concealment: activating, allowing %d apps", bundles.count)
-        assertion.activate { error in pending.finish(error: error) }
+        // Runs on MenuBarClientCore's XPC queue, never the main actor.
+        assertion.activate { @Sendable error in pending.finish(error: error) }
 
         return try await pending.result(timeout: activationTimeout)
     }

@@ -88,32 +88,35 @@ final class ConcealmentLayoutTests: XCTestCase {
         XCTAssertEqual(hidden.map(\.bundleID), ["com.a", "com.new"])
     }
 
-    func testAppsWithOnlyZeroWidthItemsAreUnplaced() {
+    func testAllowlistKeepsEverythingRunningExceptHidden() {
         let inv = [
             item(10, "com.a", "Alpha", x: 100),
-            item(11, "com.off", "TurnedOff", x: 0, w: 0),
-            item(12, "com.mixed", "Mixed", x: 120),
-            item(12, "com.mixed", "Mixed", x: 0, w: 0),
+            item(11, "com.b", "Beta", x: 900),
         ]
         let s = ConcealmentLayout.resolve(inventory: inv, boundaryX: 500, ownPID: 1)
-        XCTAssertEqual(s.unplacedBundleIDs, ["com.off"])
-        XCTAssertEqual(s.hiddenBundleIDs, ["com.a", "com.mixed"])
+        // A running app the AX walk saw nothing for (unreadable in time, or
+        // no status item) is still allowed: the allowlist fails open.
+        let allowed = ConcealmentLayout.allowedBundleIDs(
+            running: ["com.a", "com.b", "com.apple.someSystemHost"], sections: s)
+        XCTAssertEqual(allowed, ["com.b", "com.apple.someSystemHost"])
     }
 
     func testRescanAgreesWithCollapseCount() {
-        // At collapse: Alpha hidden, Beta visible, TurnedOff unplaced.
+        // At collapse: Alpha hidden, Beta visible, TurnedOff has no placed
+        // item (in neither section).
         let atCollapse = [
             item(10, "com.a", "Alpha", x: 100),
             item(11, "com.b", "Beta", x: 900),
             item(13, "com.off", "TurnedOff", x: 0, w: 0),
         ]
         let s = ConcealmentLayout.resolve(inventory: atCollapse, boundaryX: 500, ownPID: 1)
-        // A rescan with an unchanged bar must give the same answer, and an
-        // app launched since the collapse still counts as hidden.
+        XCTAssertEqual(s.hiddenItemCount, 1)
+        let allowed = ConcealmentLayout.allowedBundleIDs(
+            running: ["com.a", "com.b", "com.off"], sections: s)
+        // A rescan with an unchanged bar gives the same answer; an app
+        // launched since the collapse counts as hidden.
         let rescan = atCollapse + [item(14, "com.new", "Newcomer", x: 0, w: 0)]
-        let hidden = ConcealmentLayout.hiddenApps(
-            inventory: rescan, allowedBundleIDs: Set(s.visibleBundleIDs),
-            unplacedBundleIDs: s.unplacedBundleIDs, ownPID: 1)
+        let hidden = ConcealmentLayout.hiddenApps(inventory: rescan, allowedBundleIDs: allowed, ownPID: 1)
         XCTAssertEqual(hidden.map(\.bundleID), ["com.a", "com.new"])
     }
 }

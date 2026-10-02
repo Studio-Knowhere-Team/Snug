@@ -29,8 +29,12 @@ NS_SWIFT_NAME(ConcealmentAssertion)
 
 /// Ask MenuBarAgent to conceal every app not on the allowlist. The handler
 /// receives nil on success. Measured: it can run synchronously, before this
-/// method returns.
-- (void)activateWithCompletionHandler:(void (^)(NSError * _Nullable error))completionHandler
+/// method returns, and otherwise runs on the framework's private XPC queue.
+///
+/// NS_SWIFT_SENDABLE is load-bearing: without it, a Swift closure written in
+/// a @MainActor context is inferred main-actor-isolated, and Swift 6 traps
+/// when the framework calls it from its own queue.
+- (void)activateWithCompletionHandler:(void (NS_SWIFT_SENDABLE ^)(NSError * _Nullable error))completionHandler
     NS_SWIFT_DISABLE_ASYNC;
 
 /// Release the assertion so MenuBarAgent restores the bar.

@@ -38,6 +38,7 @@ Things to know on macOS 27:
 - Hiding is per app. An app with several icons hides and shows them together, and the right-click menu lists one row per app
 - An app that launches while Snug is closed starts hidden. Open Snug and drag it right of the circle to keep it visible
 - While Snug is closed, clicking the clock does not open Notification Center. This is a limitation of the macOS 27 mechanism
+- While Snug is closed, macOS also hides the Focus icon if you've pinned it to the menu bar. It returns when you open Snug
 - Snug must run from your Applications folder. Elsewhere, macOS hides Snug's own circle along with everything else
 
 ### macOS 26 and earlier

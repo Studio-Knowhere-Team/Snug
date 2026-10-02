@@ -42,11 +42,6 @@ enum ConcealmentLayout {
     struct Sections: Equatable, Sendable {
         let hidden: [App]
         let visible: [App]
-        /// Apps whose items ALL had zero-size frames — unplaced, or kept out
-        /// of the bar by macOS itself (turned off in System Settings, or in
-        /// the overflow). They are in neither section, so they must not be
-        /// counted as hidden later either.
-        var unplacedBundleIDs: Set<String> = []
 
         var hiddenBundleIDs: [String] { hidden.map(\.bundleID) }
         var visibleBundleIDs: [String] { visible.map(\.bundleID) }
@@ -62,11 +57,9 @@ enum ConcealmentLayout {
         // Group by bundle so multi-item apps are decided once.
         var byBundle: [String: [AXExtraItem]] = [:]
         var order: [String] = []
-        var seen: Set<String> = []
         for item in inventory {
             guard item.ownerPID != ownPID, let bundle = item.bundleID,
                   !systemBundleIDs.contains(bundle) else { continue }
-            seen.insert(bundle)
             // Zero-size frames are unplaced or concealed items; they carry no
             // position information and must not decide a section.
             guard item.frame.width > 0 else { continue }
@@ -87,8 +80,25 @@ enum ConcealmentLayout {
         }
         hidden.sort { $0.appName.localizedCaseInsensitiveCompare($1.appName) == .orderedAscending }
         visible.sort { $0.appName.localizedCaseInsensitiveCompare($1.appName) == .orderedAscending }
-        return Sections(hidden: hidden, visible: visible,
-                        unplacedBundleIDs: seen.subtracting(byBundle.keys))
+        return Sections(hidden: hidden, visible: visible)
+    }
+
+    /// Bundle IDs a collapse assertion should allow: everything running
+    /// except the hidden section (JustHide builds its allowlist the same
+    /// way).
+    ///
+    /// Allowing by exclusion fails open. An app the AX walk couldn't read in
+    /// time, or whose items had no placed frame, stays visible instead of
+    /// vanishing from the visible side, and is never counted as hidden.
+    /// Apps launched after the collapse aren't running yet, so they're
+    /// concealed as before.
+    ///
+    /// No allowlist keeps the Focus module pinned to the bar: measured on
+    /// 27.0, any live assertion conceals it, whatever bundles or system item
+    /// IDs (tried up to 65535) it allows. Ice reports the same for Control
+    /// Centre's camera/microphone indicator.
+    static func allowedBundleIDs(running: Set<String>, sections: Sections) -> Set<String> {
+        running.union(sections.visibleBundleIDs).subtracting(sections.hiddenBundleIDs)
     }
 
     /// While collapsed the bar can't be re-read for positions, but the
@@ -97,19 +107,13 @@ enum ConcealmentLayout {
     /// launched after the collapse, which macOS conceals by default because
     /// they weren't on the list. That matches the pre-27 behaviour where a
     /// new item landed left of the separator.
-    ///
-    /// `unplacedBundleIDs` (from the collapse-time `Sections`) are excluded:
-    /// `resolve` counted them in neither section, so counting them here
-    /// would make the badge jump on the first rescan after a collapse.
-    static func hiddenApps(inventory: [AXExtraItem], allowedBundleIDs: Set<String>,
-                           unplacedBundleIDs: Set<String> = [], ownPID: pid_t) -> [App] {
+    static func hiddenApps(inventory: [AXExtraItem], allowedBundleIDs: Set<String>, ownPID: pid_t) -> [App] {
         var byBundle: [String: [AXExtraItem]] = [:]
         var order: [String] = []
         for item in inventory {
             guard item.ownerPID != ownPID, let bundle = item.bundleID,
                   !systemBundleIDs.contains(bundle),
-                  !allowedBundleIDs.contains(bundle),
-                  !unplacedBundleIDs.contains(bundle) else { continue }
+                  !allowedBundleIDs.contains(bundle) else { continue }
             if byBundle[bundle] == nil { order.append(bundle) }
             byBundle[bundle, default: []].append(item)
         }

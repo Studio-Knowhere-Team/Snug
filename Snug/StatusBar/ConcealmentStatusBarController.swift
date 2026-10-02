@@ -42,10 +42,6 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
     private var assertion: MenuBarConcealment.Token?
     /// Bundle IDs the live assertion permits (excluding our own).
     private var allowedBundleIDs: Set<String> = []
-    /// Apps that had no placed item at collapse time (see
-    /// `ConcealmentLayout.Sections.unplacedBundleIDs`). Never counted as
-    /// hidden while collapsed, so rescans agree with the collapse count.
-    private var unplacedBundleIDs: Set<String> = []
 
     /// Apps in the hidden section, for the badge and the right-click menu.
     private var hiddenApps: [ConcealmentLayout.App] = []
@@ -96,12 +92,7 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
                                     name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         // Launch notifications never fire for LSUIElement apps — exactly the
         // apps that own status items — so also watch the running list itself.
-        // Background-only processes come and go constantly (a browser spawns
-        // one per tab) and can never own a status item, so changes made up
-        // entirely of them don't warrant a rescan.
-        runningAppsObservation = NSWorkspace.shared.observe(\.runningApplications, options: [.new, .old]) { [weak self] _, change in
-            let changed = (change.newValue ?? []) + (change.oldValue ?? [])
-            guard changed.isEmpty || changed.contains(where: { $0.activationPolicy != .prohibited }) else { return }
+        runningAppsObservation = NSWorkspace.shared.observe(\.runningApplications, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in self?.scheduleRescan() }
         }
         workspaceCenter.addObserver(self, selector: #selector(screensDidSleep),
@@ -270,7 +261,8 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
             Self.diag.notice("collapse boundary=\(Int(boundaryX)) hidden=\(sections.hiddenBundleIDs.joined(separator: ","), privacy: .public) visible=\(sections.visibleBundleIDs.joined(separator: ","), privacy: .public)")
 
             Self.logInventory(inventory, label: "collapse")
-            let allowed = Set(sections.visibleBundleIDs)
+            let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+            let allowed = ConcealmentLayout.allowedBundleIDs(running: running, sections: sections)
             do {
                 let token = try await MenuBarConcealment.activate(
                     allowedBundleIDs: self.allowlist(for: allowed))
@@ -284,7 +276,6 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
                 old?.invalidate()
 
                 self.allowedBundleIDs = allowed
-                self.unplacedBundleIDs = sections.unplacedBundleIDs
                 self.hiddenApps = sections.hidden
                 self.cacheIcons(for: sections.hidden)
                 self.isCollapsed = true
@@ -314,7 +305,6 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
         MenuBarConcealment.invalidateAll()
         snugLog(" expanded (live assertions now: %d)", MenuBarConcealment.liveTokenCount)
         allowedBundleIDs = []
-        unplacedBundleIDs = []
         isCollapsed = false
         updateToggleIcon()
         autoCollapseIfNeeded()
@@ -327,14 +317,12 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
         guard isCollapsed, !isBusy, assertion != nil else { return }
         let gen = generation
         let allowed = allowedBundleIDs
-        let unplaced = unplacedBundleIDs
         Task { @MainActor [weak self] in
             guard let self else { return }
             let inventory = await AccessibilityMenuBarHelper.inventory()
             guard gen == self.generation, self.isCollapsed else { return }
             let hidden = ConcealmentLayout.hiddenApps(
-                inventory: inventory, allowedBundleIDs: allowed,
-                unplacedBundleIDs: unplaced, ownPID: self.ownPID)
+                inventory: inventory, allowedBundleIDs: allowed, ownPID: self.ownPID)
             if hidden.map(\.bundleID) != self.hiddenApps.map(\.bundleID)
                 || hidden.reduce(0, { $0 + $1.items.count }) != self.hiddenItemCount {
                 snugLog(" rescan: hidden now %@", hidden.map(\.appName).joined(separator: ", "))
@@ -399,8 +387,7 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
                 old?.invalidate()
                 self.allowedBundleIDs = newAllowed
                 let hidden = ConcealmentLayout.hiddenApps(
-                    inventory: inventory, allowedBundleIDs: newAllowed,
-                    unplacedBundleIDs: self.unplacedBundleIDs, ownPID: self.ownPID)
+                    inventory: inventory, allowedBundleIDs: newAllowed, ownPID: self.ownPID)
                 self.hiddenApps = hidden
                 self.cacheIcons(for: hidden)
                 self.updateToggleIcon()
@@ -410,12 +397,12 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// The bundle allowlist for an assertion: the visible section, ourselves,
-    /// and the system agents that host Control Centre modules (Focus, Screen
-    /// Mirroring…). Those modules are not all covered by the numeric system
-    /// item IDs, and an assertion that omits their host bundle conceals them.
-    private func allowlist(for visible: Set<String>) -> [String] {
-        Array(visible) + [ownBundleID] + Array(ConcealmentLayout.systemBundleIDs)
+    /// The bundle allowlist for an assertion: `allowed` (everything running
+    /// except the hidden section — see `ConcealmentLayout.allowedBundleIDs`),
+    /// plus ourselves and the system agents that host Control Centre
+    /// modules, in case one of them isn't running at collapse time.
+    private func allowlist(for allowed: Set<String>) -> [String] {
+        Array(allowed) + [ownBundleID] + Array(ConcealmentLayout.systemBundleIDs)
     }
 
     /// Debug-only dump of everything the AX walk saw, so section decisions
