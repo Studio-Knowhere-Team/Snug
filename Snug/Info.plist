@@ -25,7 +25,7 @@
 	<key>NSAccessibilityUsageDescription</key>
 	<string>Snug uses Accessibility to see which icons are in your menu bar, so it can hide and show them, list them by name in its right-click menu, and open their menus for you.</string>
 	<key>NSHumanReadableCopyright</key>
-	<string>Copyright © 2025–2026 Mike Williams. All rights reserved.</string>
+	<string>Copyright © 2025–2026 Studio Knowhere Ltd. All rights reserved.</string>
 	<!-- Versions <= 1.1.2 shipped with this URL pointing at the `master`
 	     branch. Until those installs age out, every release must also sync
 	     `master` so their feed keeps working — see RELEASING.md. -->
