@@ -5,9 +5,10 @@ import Foundation
 ///
 /// Usage: `snugLog("message with %@ format", someArg)`
 ///
-/// In debug builds, logs are written to /tmp/snug-debug.log
-/// Read logs:  `tail -f /tmp/snug-debug.log`
-/// Clear logs: `> /tmp/snug-debug.log`
+/// In debug builds, logs are written to `snug-debug.log` in the per-user
+/// temporary directory (`NSTemporaryDirectory()`), not /tmp:
+/// Read logs:  `tail -f "$(getconf DARWIN_USER_TEMP_DIR)snug-debug.log"`
+/// Clear logs: `: > "$(getconf DARWIN_USER_TEMP_DIR)snug-debug.log"`
 
 #if DEBUG
 private let logFileURL: URL = {

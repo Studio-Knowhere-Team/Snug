@@ -10,6 +10,10 @@ struct AXExtraItem: Sendable, Equatable {
     /// against AppKit window frames, and `x` agrees between the two systems.
     let frame: CGRect
     let title: String?
+    /// False when the owning app runs outside /Applications. macOS then
+    /// conceals its items under any assertion, whatever the allowlist says
+    /// (see `MenuBarConcealment.allowlistHonoured(forAppAt:)`).
+    var canStayVisible: Bool = true
 }
 
 /// Pure section resolution for the macOS 27 concealment engine.
@@ -18,6 +22,8 @@ struct AXExtraItem: Sendable, Equatable {
 /// LEFT are the hidden section, everything else stays visible. Hiding on
 /// macOS 27 is per app (all of an app's items conceal together), so an app
 /// with items on both sides is kept visible — the most visible section wins.
+/// The exception is an app outside /Applications: macOS conceals it under
+/// any assertion, so it is always in the hidden section.
 ///
 /// Must only be fed an inventory read from an UNRESTRICTED bar. While an
 /// assertion is live, concealed items report stale frames.
@@ -37,6 +43,10 @@ enum ConcealmentLayout {
         let ownerPID: pid_t
         let appName: String
         let items: [AXExtraItem]
+
+        /// False when macOS conceals this app whenever the bar is collapsed,
+        /// whichever side of the toggle its items sit on.
+        var canStayVisible: Bool { items.allSatisfy(\.canStayVisible) }
     }
 
     struct Sections: Equatable, Sendable {
@@ -75,8 +85,10 @@ enum ConcealmentLayout {
                           ownerPID: items[0].ownerPID,
                           appName: items[0].appName,
                           items: items)
+            // An app macOS won't keep visible is hidden whichever side of the
+            // toggle it sits on, so the badge and menu match the bar.
             let allLeft = items.allSatisfy { $0.frame.midX < boundaryX }
-            if allLeft { hidden.append(app) } else { visible.append(app) }
+            if allLeft || !app.canStayVisible { hidden.append(app) } else { visible.append(app) }
         }
         hidden.sort { $0.appName.localizedCaseInsensitiveCompare($1.appName) == .orderedAscending }
         visible.sort { $0.appName.localizedCaseInsensitiveCompare($1.appName) == .orderedAscending }

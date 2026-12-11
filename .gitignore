@@ -2,12 +2,20 @@
 build/
 DerivedData/
 *.xcodeproj/
+xcuserdata/
 *.xcuserstate
 xcschememanagement.plist
+*.xcarchive/
+*.dSYM/
+*.dSYM.zip
+.swiftpm/
+/Packages/
 
 # macOS
 .DS_Store
 ._*
+.Spotlight-V100
+.Trashes
 
 # DMG build artifacts
 *.dmg
@@ -17,6 +25,27 @@ dmg_staging/
 # Xcode export artifacts
 Snug *.app
 Snug 20*/
+*.app/
+*.zip
+
+# Signing material and secrets — never commit
+*.p12
+*.cer
+*.certSigningRequest
+*.mobileprovision
+*.provisionprofile
+*.pem
+*.key
+.env
+.env.*
+*private_key*
+
+# Logs and diagnostics
+*.log
+*.crash
+*.ips
+*.memgraph
+*.trace/
 
 # Claude Code
 .claude/
@@ -35,5 +64,7 @@ tests/
 # Misc
 *.swp
 *~
+*.orig
+*.rej
 notch-dropdown-issues.csv
 *.csv

@@ -506,6 +506,7 @@ extension AccessibilityMenuBarHelper {
         let pid: pid_t
         let bundleID: String?
         let name: String
+        let canStayVisible: Bool
     }
 
     /// Every status item every running app exposes under `AXExtrasMenuBar`.
@@ -525,7 +526,8 @@ extension AccessibilityMenuBarHelper {
             .filter { $0.processIdentifier != ownPID && $0.bundleURL?.pathExtension == "app" }
             .map { InventoryCandidate(pid: $0.processIdentifier,
                                       bundleID: $0.bundleIdentifier,
-                                      name: $0.localizedName ?? "Unknown") }
+                                      name: $0.localizedName ?? "Unknown",
+                                      canStayVisible: $0.bundleURL.map(MenuBarConcealment.allowlistHonoured(forAppAt:)) ?? true) }
         // The walk blocks on AX round-trips, so it runs on a GCD queue
         // rather than tying up a Swift-concurrency pool thread.
         return await withCheckedContinuation { continuation in
@@ -544,7 +546,8 @@ extension AccessibilityMenuBarHelper {
         let results = OSAllocatedUnfairLock(initialState: [[AXExtraItem]](repeating: [], count: candidates.count))
         DispatchQueue.concurrentPerform(iterations: candidates.count) { index in
             let candidate = candidates[index]
-            let items = extras(ofPID: candidate.pid, bundleID: candidate.bundleID, name: candidate.name)
+            let items = extras(ofPID: candidate.pid, bundleID: candidate.bundleID, name: candidate.name,
+                               canStayVisible: candidate.canStayVisible)
             guard !items.isEmpty else { return }
             results.withLock { $0[index] = items }
         }
@@ -553,7 +556,8 @@ extension AccessibilityMenuBarHelper {
 
     /// One app's extras. `nonisolated` so both the inventory walk and the
     /// activation poll can call it off the main actor.
-    nonisolated static func extras(ofPID pid: pid_t, bundleID: String?, name: String) -> [AXExtraItem] {
+    nonisolated static func extras(ofPID pid: pid_t, bundleID: String?, name: String,
+                                   canStayVisible: Bool = true) -> [AXExtraItem] {
         let axApp = AXUIElementCreateApplication(pid)
         // One hung app must not stall the whole walk for the AX default (~6 s).
         AXUIElementSetMessagingTimeout(axApp, 0.1)
@@ -574,7 +578,8 @@ extension AccessibilityMenuBarHelper {
                         bundleID: bundleID,
                         appName: name,
                         frame: axFrame(of: child),
-                        title: axStringAttribute(child, kAXTitleAttribute))
+                        title: axStringAttribute(child, kAXTitleAttribute),
+                        canStayVisible: canStayVisible)
         }
     }
 }

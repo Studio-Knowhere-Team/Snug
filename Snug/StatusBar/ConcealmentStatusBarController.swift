@@ -63,6 +63,17 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
     private var hasWarnedAboutLocation = false
     private var lastUnavailableReason: String?
     private var contextMenuIsOpen = false
+    /// MenuBarAgent's pid when the live assertion was activated. The
+    /// assertion lives in that process: when MenuBarAgent crashes or is
+    /// relaunched (observed on 27.0 during a FaceTime call) it is gone and
+    /// every icon is back on screen, so the badge must not keep saying
+    /// collapsed. See `rescanWhileCollapsed`.
+    private var menuBarAgentPIDAtActivation: pid_t?
+
+    private static var menuBarAgentPID: pid_t? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.MenuBarAgent")
+            .first?.processIdentifier
+    }
 
     // MARK: - Init
 
@@ -276,6 +287,7 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
                 old?.invalidate()
 
                 self.allowedBundleIDs = allowed
+                self.menuBarAgentPIDAtActivation = Self.menuBarAgentPID
                 self.hiddenApps = sections.hidden
                 self.cacheIcons(for: sections.hidden)
                 self.isCollapsed = true
@@ -305,6 +317,7 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
         MenuBarConcealment.invalidateAll()
         snugLog(" expanded (live assertions now: %d)", MenuBarConcealment.liveTokenCount)
         allowedBundleIDs = []
+        menuBarAgentPIDAtActivation = nil
         isCollapsed = false
         updateToggleIcon()
         autoCollapseIfNeeded()
@@ -315,6 +328,20 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
     /// and apps launched since the collapse are concealed by default.
     private func rescanWhileCollapsed() {
         guard isCollapsed, !isBusy, assertion != nil else { return }
+        if let asserted = menuBarAgentPIDAtActivation, let current = Self.menuBarAgentPID,
+           current != asserted {
+            // MenuBarAgent restarted. Our assertion died with it and every
+            // icon is already back on screen, so show the truthful expanded
+            // state rather than a badge over a fully visible bar. Nothing
+            // re-collapses automatically here: if the restriction were what
+            // keeps crashing the agent, that would loop. Auto-collapse (when
+            // on) re-arms through expandMenuBar as usual.
+            snugLog(" MenuBarAgent restarted (pid %d -> %d): assertion lost, showing expanded",
+                    asserted, current)
+            Self.diag.notice("MenuBarAgent restarted (pid \(asserted) -> \(current)); assertion lost, resyncing to expanded")
+            expandMenuBar()
+            return
+        }
         let gen = generation
         let allowed = allowedBundleIDs
         Task { @MainActor [weak self] in
@@ -386,6 +413,7 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
                 self.assertion = token
                 old?.invalidate()
                 self.allowedBundleIDs = newAllowed
+                self.menuBarAgentPIDAtActivation = Self.menuBarAgentPID
                 let hidden = ConcealmentLayout.hiddenApps(
                     inventory: inventory, allowedBundleIDs: newAllowed, ownPID: self.ownPID)
                 self.hiddenApps = hidden
@@ -414,7 +442,7 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
 
     private static func logInventory(_ inventory: [AXExtraItem], label: String) {
         for item in inventory {
-            diag.notice("[\(label, privacy: .public)] pid=\(item.ownerPID) \(item.appName, privacy: .public) (\(item.bundleID ?? "-", privacy: .public)) x=\(Int(item.frame.minX)) w=\(Int(item.frame.width)) title=\(item.title ?? "", privacy: .public)")
+            diag.notice("[\(label, privacy: .public)] pid=\(item.ownerPID) \(item.appName, privacy: .public) (\(item.bundleID ?? "-", privacy: .public)) x=\(Int(item.frame.minX)) w=\(Int(item.frame.width)) title=\(item.title ?? "", privacy: .public)\(item.canStayVisible ? "" : " outside-/Applications", privacy: .public)")
         }
     }
 
@@ -440,9 +468,14 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
     private func warnAboutLocationIfNeeded() -> Bool {
         guard !MenuBarConcealment.runsFromApplicationsFolder, !hasWarnedAboutLocation else { return true }
         hasWarnedAboutLocation = true
+        // The modal alert spins a nested run loop. A toggle click or the
+        // auto-collapse timer arriving meanwhile would otherwise pass the
+        // (already answered) warning and collapse behind the dialog.
+        isBusy = true
+        defer { isBusy = false }
         let alert = NSAlert()
         alert.messageText = "Snug is not running from the Applications folder"
-        alert.informativeText = "On macOS 27, macOS only keeps an app's own menu bar icon visible while hiding others if the app is installed in Applications. Running from here, Snug's own toggle may disappear when it collapses the bar. Quit Snug to restore the menu bar.\n\nMove Snug.app to /Applications and relaunch."
+        alert.informativeText = "On macOS 27, macOS only keeps an app's own menu bar icon visible while hiding others if the app is in the main Applications folder (/Applications). Running from here, Snug's own toggle may disappear when it collapses the bar. Quit Snug to restore the menu bar.\n\nMove Snug.app to /Applications and relaunch."
         alert.addButton(withTitle: "Collapse Anyway")
         alert.addButton(withTitle: "Don't Collapse")
         NSApp.activate(ignoringOtherApps: true)
@@ -546,6 +579,10 @@ final class ConcealmentStatusBarController: NSObject, NSMenuDelegate {
                 menuItem.image = icon
                 // macOS 27 hides menu item images by default.
                 menuItem.preferredImageVisibility = .visible
+            }
+            if !app.canStayVisible {
+                menuItem.subtitle = "Not in /Applications, so macOS keeps it hidden"
+                menuItem.toolTip = "While Snug is closed, macOS only keeps apps installed in /Applications visible. Move this app there to keep its icon visible."
             }
             menu.addItem(menuItem)
         }

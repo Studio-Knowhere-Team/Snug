@@ -60,9 +60,16 @@ struct GeneralSettingsView: View {
                     }
 
                     Label {
-                        Text("When closed, the filled circle shows the count of hidden items.")
+                        Text(UsageText.count)
                     } icon: {
                         Image(systemName: "number")
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Label {
+                        Text(UsageText.rightClick)
+                    } icon: {
+                        Image(systemName: "cursorarrow.click.2")
                             .foregroundStyle(.secondary)
                     }
 

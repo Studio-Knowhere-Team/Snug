@@ -26,16 +26,22 @@ import AppKit
 /// - `MBAssessmentModeAssertion -activateWithConfiguration:completionHandler:`
 ///   Completion receives an `NSError?`. Activation stalls MenuBarAgent for
 ///   100–150 ms. `-invalidate` (or process exit) restores the bar.
-/// - An allowlist entry is only honoured for an app running from an
-///   Applications folder. A debug build run from DerivedData conceals its
-///   own status item — see `MenuBarConcealment.runsFromApplicationsFolder`.
+/// - An allowlist entry is only honoured for an app in /Applications.
+///   Anywhere else (~/Applications, an Xcode build folder) the app's items
+///   are concealed whatever the allowlist says — see
+///   `allowlistHonoured(forAppAt:)`.
 /// - Hiding is per app: all of an app's items hide or show together.
 /// - While an assertion is live, MenuBarAgent ignores clicks on the clock, so
 ///   Notification Center cannot be opened from the menu bar.
-/// - Some Control Centre items are concealed by ANY live assertion, whatever
-///   it allows: the pinned Focus module (measured: bundle IDs and system item
-///   IDs up to 65535 make no difference) and, per Ice, the camera/microphone
-///   indicator.
+/// - Some MenuBarAgent-hosted items are concealed by ANY live assertion,
+///   whatever it allows: the pinned Focus module (measured: bundle IDs and
+///   system item IDs up to 65535 make no difference) and the camera/
+///   microphone module, the pill that appears during a FaceTime or other
+///   call. Measured 2026-10-07: that pill is owned by MenuBarAgent in the AX
+///   tree, has no bundle identifier (MenuBarAgent logs it as "status item:
+///   nil" when concealing), and the restriction's XPC request
+///   (`acquireAssertionWithID:origin:allowedSystemItems:allowedBundleIdentifiers:`)
+///   carries only those two allow dimensions, so nothing can exempt it.
 ///
 /// The private classes are reached through `ConcealmentAssertion`, a small
 /// Objective-C bridge that resolves every class and selector at runtime, so
@@ -54,14 +60,22 @@ enum MenuBarConcealment {
     /// Whether the concealment facility exists on this macOS.
     static var isAvailable: Bool { ConcealmentAssertion.isAvailable }
 
-    /// Whether the running bundle lives somewhere the allowlist is honoured.
-    /// Measured: an app run from a build directory has its own item
-    /// concealed by every assertion, listed or not.
+    /// Whether MenuBarAgent honours an allowlist entry for the app at `url`.
+    ///
+    /// Measured on 27.0 with one ad-hoc-signed test app launched the same
+    /// way from three places: from /Applications its item stayed up; from
+    /// ~/Applications and from a build folder it was concealed, whatever the
+    /// allowlist said. So the signature and the launch method don't matter,
+    /// and the Applications folder in the home folder doesn't count. Apple's
+    /// own locations under /System are treated as honoured.
+    static func allowlistHonoured(forAppAt url: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        return path.hasPrefix("/Applications/") || path.hasPrefix("/System/")
+    }
+
+    /// Whether Snug itself runs where its own toggle can stay visible.
     static var runsFromApplicationsFolder: Bool {
-        let path = Bundle.main.bundleURL.standardizedFileURL.path
-        return path.hasPrefix("/Applications/")
-            || path.hasPrefix("/System/Applications/")
-            || path.contains("/Applications/")
+        allowlistHonoured(forAppAt: Bundle.main.bundleURL)
     }
 
     enum Failure: LocalizedError {
@@ -189,20 +203,22 @@ enum MenuBarConcealment {
             settled = true
             let cont = continuation
             continuation = nil
-            lock.unlock()
-
             let outcome: Result<Token, Error>
             if let error {
-                assertion.invalidate()
                 outcome = .failure(Failure.rejected(error.localizedDescription))
             } else {
                 outcome = .success(Token(assertion: assertion))
             }
-            if let cont {
-                cont.resume(with: outcome)
-            } else {
-                lock.lock(); earlyOutcome = outcome; lock.unlock()
-            }
+            // No continuation yet means `result(timeout:)` hasn't run. Park
+            // the answer under the SAME lock acquisition that marked us
+            // settled: with a separate acquisition, `result` could observe
+            // `settled` with no outcome and report a timeout for an
+            // activation that succeeded, orphaning a live assertion.
+            if cont == nil { earlyOutcome = outcome }
+            lock.unlock()
+
+            if error != nil { assertion.invalidate() }
+            cont?.resume(with: outcome)
         }
 
         func result(timeout: Duration) async throws -> Token {

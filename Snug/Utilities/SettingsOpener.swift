@@ -18,6 +18,9 @@ enum SettingsOpener {
         let window = NSWindow(contentViewController: hostingController)
         window.title = "Snug Settings"
         window.styleMask = [.titled, .closable]
+        // The controller keeps the window for reopening; AppKit must not
+        // release it on close as well.
+        window.isReleasedWhenClosed = false
         window.setContentSize(NSSize(width: 420, height: 480))
         window.center()
 

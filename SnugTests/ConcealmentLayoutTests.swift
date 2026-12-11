@@ -88,6 +88,18 @@ final class ConcealmentLayoutTests: XCTestCase {
         XCTAssertEqual(hidden.map(\.bundleID), ["com.a", "com.new"])
     }
 
+    func testAppOutsideApplicationsIsHiddenWhicheverSide() {
+        // macOS conceals an app outside /Applications under any assertion,
+        // so Snug must count it as hidden even right of the toggle.
+        var devBuild = item(12, "com.dev", "DevBuild", x: 900)
+        devBuild.canStayVisible = false
+        let inv = [item(10, "com.a", "Alpha", x: 100), devBuild, item(11, "com.b", "Beta", x: 950)]
+        let s = ConcealmentLayout.resolve(inventory: inv, boundaryX: 500, ownPID: 1)
+        XCTAssertEqual(s.hiddenBundleIDs, ["com.a", "com.dev"])
+        XCTAssertEqual(s.visibleBundleIDs, ["com.b"])
+        XCTAssertEqual(s.hidden.map(\.canStayVisible), [true, false])
+    }
+
     func testAllowlistKeepsEverythingRunningExceptHidden() {
         let inv = [
             item(10, "com.a", "Alpha", x: 100),
